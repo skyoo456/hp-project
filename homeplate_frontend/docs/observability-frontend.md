@@ -1,9 +1,11 @@
-# HomePlate Frontend Observability Policy (Final)
+# HomePlate 프론트엔드 관측 설계 기록
+
+> 실습 당시의 설계 목표와 점검 항목입니다. AWS 환경은 종료됐습니다. 현재 구현과 환경 변수는 [RUM 모듈 문서](../src/lib/rum/README.md)를 참고하세요.
 
 ## 0) 목적
 
 - RUM(프론트) 이벤트/에러/성능을 수집해 장애/성능 문제를 재현 없이 추적한다.
-- PII 원문 0, 토큰/쿠키 0, 카디널리티 폭발 0
+- 개인정보 원문과 토큰·쿠키 전송을 피하고 라벨 값의 종류를 제한하는 것이 목표다.
 - 온프레 → EKS 전환 시 수집 URL 변경만으로 동작하도록 한다.
 
 ## 1) 고정 규칙(변경 금지)
@@ -11,7 +13,7 @@
 - service.name = homeplate-web
 - deployment.environment = prod
 - k8s.cluster.name = hp-onprem
-- RUM_INGEST_URL = https://rum.homeplate.site/collect
+- 수집 주소는 테스트 환경의 `RUM_ENDPOINT`로 지정
 - route는 “템플릿(route template)”만 전송 (예: /tickets/[gameId]) — query 포함 URL 금지
 
 ## 2) PII/보안 정책
@@ -62,5 +64,5 @@
 ## 6) 검증
 
 - 브라우저 DevTools > Network
-  - POST https://rum.homeplate.site/collect 가 200/204 응답
+  - 테스트 수집기가 POST 요청에 200 또는 204로 응답하는지 확인
   - Request Payload에 PII/토큰/쿠키/전체 URL/stacktrace 전문이 없는지 확인

@@ -1,58 +1,17 @@
-# RUM (Grafana Faro) 연동
+# 브라우저 관측 | Grafana Faro
 
-## 구성
+[예매 화면](../../../README.md)에서 사용자 동작, 오류와 트레이스를 수집하는 모듈입니다. 과거 AWS 수집 주소를 사용하는 실습은 종료했습니다.
 
-| 파일          | 역할                                                                                              |
-| ------------- | ------------------------------------------------------------------------------------------------- |
-| `config.ts`   | enabled, appName, env, endpointUrl, sampleRate, allowedOrigins (env / `window.__RUM_*` 우선)      |
-| `session.ts`  | localStorage 익명 UUID (`enduser.session_id`)                                                     |
-| `events.ts`   | 이벤트·속성 allowlist                                                                             |
-| `errors.ts`   | 에러 정규화 (message 120자, PII 마스킹, stack_hash만)                                             |
-| `sanitize.ts` | allowlist·PII·pathname·길이 제한                                                                  |
-| `route.ts`    | usePathname → `ui.page_view`                                                                      |
-| `client.ts`   | initRum, rumEvent, TracingInstrumentation (trace header 전파)                                     |
-| `metrics.ts`  | OTLP 메트릭 전송 (Pageviews, UI errors, FCP/TTFB). `RUM_OTLP_METRICS_ENDPOINT` 설정 시에만 활성화 |
+## 설정과 처리 순서
 
-- **Tracing**: API 요청 대상 URL이 `propagateTraceHeaderCorsUrls` 패턴과 일치할 때만 traceparent/tracestate 전파. fetch/XHR 모두 적용. 패턴: localhost:8080, homeplate.site, api.homeplate.site, 및 런타임 `window.__API_BASE_URL__`.
-- 실패 시 앱 동작에는 영향 없음.
+1. [런타임 설정](../../app/RumEnvScript.tsx)과 [설정 조회](config.ts)가 `RUM_ENABLED`, `RUM_ENDPOINT`, `RUM_APP_NAME`, `RUM_ENV`, `RUM_CLUSTER`, `RUM_SAMPLE_RATE`를 전달합니다. 테스트 수집기 주소를 준비할 때까지 수집을 끕니다.
+2. [Faro 초기화](client.ts)와 [경로 처리](route.ts), [이벤트 정의](events.ts)가 브라우저 동작을 기록합니다. [오류 정규화](errors.ts)와 [필드 필터링](sanitize.ts)을 함께 확인합니다.
+3. [메트릭 모듈](metrics.ts)은 `RUM_OTLP_METRICS_ENDPOINT`를 설정한 경우 별도 OTLP HTTP 경로로 페이지 조회, UI 오류, FCP와 TTFB를 전송합니다. [Alloy 수집 설정](../../../../homeplate-obs-eks-portfolio-staging/helm/alloy/alloy-collector-values.yaml)에서 로그·트레이스와 메트릭의 전달 경로를 확인할 수 있습니다.
 
-## env (런타임, 서버 전용)
+## 테스트 체크리스트
 
-- `RUM_ENABLED` (true/false)
-- `RUM_ENDPOINT` (기본: https://homeplate.site/collect)
-- `RUM_APP_NAME`, `RUM_ENV`, `RUM_CLUSTER`, `RUM_SAMPLE_RATE`
-- `RUM_OTLP_METRICS_ENDPOINT` (선택) — 설정 시에만 OTLP 메트릭 전송. 예: `https://<collector>/v1/metrics`
+- 통제된 테스트 API와 수집기를 지정하고 브라우저 네트워크 탭에서 전송 대상과 응답을 확인합니다.
+- API 요청의 추적 헤더는 허용한 대상에만 전달되는지, 교차 출처 요청과 CORS 설정이 맞는지 확인합니다.
+- 수집 본문에 인증값, 쿠키, 실제 사용자 정보, 쿼리 문자열이나 주문 식별자가 남지 않는지 검사합니다. [초기 설계 문서](../../../docs/observability-frontend.md)의 요구사항과 실제 전송 결과를 구분합니다.
 
-수집 서버 CORS 허용 필요.
-
-## OTLP 메트릭 (추가 전송)
-
-기존 로그/트레이스와 별도로, **메트릭만** OTLP HTTP로 전송합니다. `RUM_OTLP_METRICS_ENDPOINT`가 비어 있으면 메트릭 전송 비활성화.
-
-**공유용 — OTLP exporter 설정 블록 (endpoint 포함, URL/토큰 마스킹 가능):**
-
-```ts
-// src/lib/rum/metrics.ts 내 초기화 일부
-const url = endpoint.endsWith("/v1/metrics")
-  ? endpoint
-  : endpoint.replace(/\/?$/, "") + "/v1/metrics";
-const exporter = new OTLPMetricExporter({
-  url,
-  // headers: 인증 필요 시 K8s Secret에서 주입한 값을 여기 연결 가능
-});
-const reader = new PeriodicExportingMetricReader({
-  exporter,
-  exportIntervalMillis: 10_000,
-  exportTimeoutMillis: 5_000,
-});
-meterProvider = new MeterProvider({ resource, readers: [reader] });
-```
-
-**메트릭 키:** `rum_pageviews_total`, `rum_ui_errors_total`, `rum_web_vitals_fcp_ms`, `rum_web_vitals_ttfb_ms`.  
-**라벨:** app_name, app_environment, app_version, page_url, browser_name, browser_os (session_id는 미포함).
-
-## Trace header (traceparent) 검증
-
-1. **RUM_ENABLED=true** 인지 확인 (false면 전파 안 함).
-2. DevTools → **Network** → API 요청 선택 → **Request Headers**에 `traceparent` 있는지 확인.
-3. **서버에 안 보일 때**: 백엔드 CORS `Access-Control-Allow-Headers`에 **traceparent**, **tracestate**, **baggage** 포함 필수. 없으면 preflight 후 실제 요청에서 헤더가 빠질 수 있음.
+이번 검수에서는 설정과 코드 경로를 대조했습니다. 실습 당시의 모든 요청 본문과 개인정보 필터링 결과는 확인하지 못했습니다.
