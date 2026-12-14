@@ -1,119 +1,69 @@
-# aws-eks
+# HomePlate | EKS 관측 설정
 
-**HomePlate EKS** 환경에서 관측 가능성(Observability), 알림, AIOps 연동을 위한 Kubernetes·Helm·Kustomize 인프라 코드 저장소입니다.
+[HomePlate](../README.md)에서 담당한 관측 환경 중 **AWS EKS용 설정**을 모았습니다. 실습은 종료됐으며, 온프레미스 클러스터와 EKS 전체를 생성하는 코드는 포함하지 않습니다.
 
-## 역할 (담당 범위)
+## 신호가 모이는 경로
 
-Observability / **EKS** / **Grafana** / **Loki** / **Tempo** / **Alerting**(Alertmanager, PrometheusRule) / **AIOps** 앱 배포 및 모니터링 연동을 다룹니다.
+- **Metrics** · [ServiceMonitor와 PodMonitor](kustomize/base/monitors)로 수집 대상을 지정했습니다. [Exporter](kustomize/base/exporters)와 [YACE](helm/yace/values-yace.yaml)를 통해 데이터베이스 및 CloudWatch 지표도 연결했습니다.
+- **Logs와 Traces** · [Alloy 로그 수집](helm/alloy/alloy-logs-values.yaml)은 Loki로, [OTLP 수집](helm/alloy/alloy-collector-values.yaml)은 트레이스를 Tempo로 전달합니다.
+- **RUM** · [예매 화면의 Faro](../homeplate_frontend/src/lib/rum/README.md)에서 오는 로그와 트레이스를 Alloy가 나눠 전달합니다. 별도의 OTLP 메트릭 경로는 Prometheus remote write로 이어집니다.
 
-## Source of truth
+## 어떤 지표를 먼저 볼 것인가
 
-실제 배포와 운영에 사용하는 기준 경로는 아래입니다.
+[Overview](kustomize/base/grafana/dashboards/00_overview.json)에서 이상 영역을 찾고 아래 대시보드로 이동합니다. 마지막 열은 각 영역의 사용자 정의 알림 규칙 수입니다.
 
-| 경로             | 역할                                                                                |
-| ---------------- | ----------------------------------------------------------------------------------- |
-| **`helm/`**      | kube-prometheus-stack, Loki, Tempo, Alloy, YACE 등 서드파티 차트용 values           |
-| **`kustomize/`** | 앱·ServiceMonitor·Exporter·Grafana 대시보드·PrometheusRule 등 운영 매니페스트       |
-| **`infra/`**     | AlertmanagerConfig, ExternalSecret, IAM 정책·신뢰 정책 등 클러스터/계정 수준 리소스 |
+| 영역 | 확인할 신호 | 규칙 |
+| --- | --- | ---: |
+| [Infrastructure](kustomize/base/grafana/dashboards/01_infrastructure.json) | 노드와 Pod 상태, PVC | 18 |
+| [Platform](kustomize/base/grafana/dashboards/02_platform.json) | ALB 오류·지연, Istio | 12 |
+| [Delivery](kustomize/base/grafana/dashboards/03_delivery.json) | Jenkins 대기열, Argo CD | 15 |
+| [Observability](kustomize/base/grafana/dashboards/04_observability.json) | 수집 대상과 관측 도구 상태 | 22 |
+| [Data](kustomize/base/grafana/dashboards/05_data.json) | RDS, MariaDB, Redis | 34 |
+| [Application](kustomize/base/grafana/dashboards/06_application.json) | 가용성, HTTP 오류와 지연 | 27 |
+| [UX](kustomize/base/grafana/dashboards/07_ux.json) | 브라우저 이벤트와 예외 | 3 |
 
-참고·아카이브만 해당하는 경로:
+[대시보드 등록 목록](kustomize/base/grafana/kustomization.yaml)에는 Overview 포함 8개가 있습니다. 예를 들어 Delivery에서 Jenkins 상태가 비정상이면 먼저 타깃이 발견됐는지, 다음으로 마지막 수집 오류가 있는지 확인합니다. `up == 0`만으로는 시계열 자체가 사라진 경우를 찾기 어렵습니다.
 
-- **`origins/`** — 과거 차트/참고용. 활성 배포 소스가 아님.
-- **`aiops/`**, **`kps/`**, **`loki/`**, **`tempo/`** 등 저장소 루트의 동일 이름 디렉터리 — 레거시·미러; 활성 소스는 위 표를 따름.
+## 알림 규칙과 전달 정책
 
-## Secrets 정책
+[기본 규칙 파일](kustomize/base/prometheusrule/00-prometheusrule-all.yaml)에서 `alert` 항목 131개를 확인했습니다. [AlertmanagerConfig](infra/alertmanager/01-alertmanagerconfig.yaml)는 그룹화와 전달, 억제를 담당합니다.
 
-- **실제 비밀 값은 Git에 커밋하지 않습니다.** AWS Secrets Manager(또는 이에 상응하는 비밀 저장소)와 **ExternalSecret** / **SecretStore** 조합으로 클러스터에 주입하는 방향을 사용했습니다.
-- 로컬 전용 파일(예: overlay의 `.env`)과 이름이 고정된 Secret YAML은 **`.gitignore`**로 제외합니다.
-- 이 저장소에는 **`*.example.yaml`**, **`*.example.json`** 형태의 **스키마·플레이스홀더만** 포함합니다. 예:
-  - `aiops/01-aiops-backend-secret.example.yaml`
-  - `alertmanager-webhooks.example.json`
-  - `kustomize/base/apps/aiops/04-aiops-frontend-auth.example.yaml` — `aiops-frontend-auth` Secret은 배포 시 생성하고, 매니페스트에는 Deployment/Service만 둡니다.
+- `layer`가 있으면 `cluster`, `environment`, `layer`, `component`, `severity`로 그룹화합니다. 기본 경로의 그룹 키는 `cluster`, `namespace`, `alertname`, `severity`입니다.
+- Warning 51개와 Critical 80개를 서로 다른 Slack 수신 설정으로 보냅니다. 동일한 클러스터·환경·계층·구성 요소에서 Critical이 활성화되면 Warning 통지를 억제합니다.
+- 두 수신 설정 모두 발생·해제 웹훅을 보냅니다. [포털의 필수 라벨 검사](../homeplate_aiops/ops-portal/services.py#L86-L138)는 수신 후에 이뤄집니다.
 
-## 검증 방법
+### 집계 기준과 차이
 
-### Helm
+[archive의 라벨 보완본](archive/00-prometheusrule-all.with-namespace-service.yaml)은 132개로, 기본 파일보다 `AlbElb5xxRateWarning`이 1개 더 있습니다. 기본 파일에는 개별 규칙의 고정 라벨로 `namespace`와 `service`가 명시되지 않았습니다. 쿼리 결과에서 라벨을 물려받을 수도 있어 실제 누락 여부는 발화 데이터로 확인해야 합니다. 보완본의 배포 여부는 확인하지 못했습니다.
 
-```bash
-helm lint <chart> -f <values-file>
-helm template <release-name> <chart> -f <values-file> > /dev/null
-```
-
-### Kustomize
+다음 명령은 이 디렉터리에서 실행하는 읽기 전용 점검입니다. Python과 PyYAML이 필요합니다.
 
 ```bash
-kubectl kustomize kustomize/base
-kubectl kustomize kustomize/overlays/prod
-kubectl apply --dry-run=server -k kustomize/overlays/prod
+python - <<'PY'
+from collections import Counter
+from pathlib import Path
+import yaml
+
+base = Path("kustomize/base")
+folder = base / "prometheusrule"
+path = next(folder.glob("00*"))
+text = path.read_text("utf8")
+rules = []
+for doc in yaml.safe_load_all(text):
+    groups = doc["spec"]["groups"]
+    for group in groups:
+        for r in group["rules"]:
+            if "alert" in r:
+                rules.append(r["labels"])
+print(len(rules))
+for key in ("severity", "layer"):
+    values = [r[key] for r in rules]
+    counts = Counter(values)
+    print(counts)
+
+PY
 ```
 
-## 구조 (요약)
+## 재현에 필요한 조건
 
-### helm/
-
-서드파티 설치용 values만 둡니다.
-
-- `helm/kps/` — kube-prometheus-stack
-- `helm/alloy/` — Alloy 수집·로그
-- `helm/loki/` — Loki
-- `helm/tempo/` — Tempo
-- `helm/yace/` — YACE (CloudWatch exporter)
-
-### kustomize/
-
-팀이 관리하는 운영 매니페스트.
-
-- `kustomize/base/apps/aiops/` — AIOps 앱
-- `kustomize/base/monitors/` — ServiceMonitor + metrics Service
-- `kustomize/base/exporters/` — mysqld / Redis 등 exporter
-- `kustomize/base/grafana/` — Grafana 대시보드 ConfigMap
-- `kustomize/base/prometheusrule/` — PrometheusRule (레이어 알림)
-- `kustomize/overlays/prod/` — 프로덕션 overlay
-
-### infra/
-
-클러스터 단위 설정. Kustomize overlay 적용 경로와 별도로 수동 또는 별 파이프라인으로 적용합니다.
-
-- `infra/alertmanager/` — AlertmanagerConfig
-- `infra/externalsecrets/` — SecretStore + ExternalSecret
-- `infra/iam/` — IAM 정책·신뢰 정책 참고 파일
-- `infra/lbc/`, `infra/loki/`, `infra/tempo/`, `infra/yace/` — IRSA 등 신뢰 정책
-
-적용 예:
-
-```bash
-kubectl apply -f infra/alertmanager/
-kubectl apply -f infra/externalsecrets/observability/
-```
-
-### archive/
-
-루트에 두기 부적절한 대시보드/규칙 JSON·YAML 스냅샷 등을 보관합니다. 배포 소스 오브 트루스는 아닙니다.
-
-## 운영 규칙
-
-- **Helm** = 서드파티 컴포넌트 설치
-- **Kustomize** = 운영 리소스(앱, 모니터, 룰, 대시보드)
-- **infra** = 클러스터 인프라, 수동 적용
-- **origins / 루트 레거시 디렉터리** = 참고·아카이브
-
-## Apply (참고)
-
-### 운영 리소스
-
-```bash
-kubectl apply -k kustomize/overlays/prod
-```
-
-### 클러스터 인프라 (수동)
-
-```bash
-kubectl apply -f infra/alertmanager/
-kubectl apply -f infra/externalsecrets/observability/
-```
-
-## Secrets (로컬)
-
-- 실제 `.env` 파일은 로컬 전용입니다.
-- Secrets Manager + ExternalSecret으로 운영합니다.
-- `kustomize/overlays/prod/`의 secretGenerator는 로컬 `.env`를 사용합니다(커밋하지 않음).
+[Helm](helm)은 차트와 values, [Kustomize base](kustomize/base)는 앱·수집 대상·대시보드·규칙을 담습니다. [infra](infra)의 Alertmanager와 외부 시크릿 설정은 별도 리소스입니다. [prod 오버레이](kustomize/overlays/prod/kustomization.yaml)는 공개본에 없는 인증용 env 파일을 요구합니다. 대상 클러스터의 CRD, 스토리지, IAM과 인증 설정 없이 전체 배포할 수 없습니다. 이번 검증은 파일 집계와 설정 대조까지 진행했습니다.

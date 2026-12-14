@@ -1,104 +1,60 @@
-# hp-ai-back
+# AIOps API | 장애 기록과 분석
 
-AIOps Portal (Backend) — Alertmanager 웹훅 수신, Cases/Snapshots API, Bedrock(Claude) AI 요약 연동.
+[HomePlate](../../README.md) 운영 포털의 Python·FastAPI 백엔드입니다. [운영 화면](../ops-site/README.md)과 연결해 장애 시점의 데이터를 조회하고 필요할 때만 AI 분석을 요청합니다. 기존 AWS 실습 환경은 종료됐습니다.
 
-## AI Summary (Phase2) 테스트
+## 웹훅 한 건을 따라가기
 
-Bedrock 연동 후 아래 순서로 확인한다.
+1. [웹훅 라우터](routers/webhook.py)에서 `POST /webhook/alertmanager` 요청을 받습니다. [스키마](schemas.py)에 따라 한 요청에 여러 알림이 들어올 수 있습니다.
+2. [처리 함수](services.py#L111-L262)는 트랜잭션 안에서 개별 알림을 순회합니다. 클러스터·환경·네임스페이스·서비스로 키를 만들고 PostgreSQL에 케이스와 이벤트 이력을 기록합니다. `namespace`나 `service`가 없으면 해당 알림만 건너뜁니다.
+3. 같은 요청에서 이미 스냅샷을 만든 케이스이거나 최근 2분 이내 기록이 있으면 자동 수집을 생략합니다. 나머지는 [수집기](collector.py#L254-L285)가 처리 시각 기준 30분 구간을 조회합니다. Prometheus, Loki, Tempo별 결과·상태·오류를 구분해 기록합니다.
+4. [케이스 조회](routers/cases.py)의 `GET /cases/{case_id}`로 이력과 최신 스냅샷을 봅니다. `POST /cases/{case_id}/refresh`는 [2분 검사 없이 재수집](services.py#L503-L550)합니다.
 
-1. **스냅샷 ID 확인**  
-   케이스가 있고 해당 케이스에 스냅샷이 있어야 한다.  
-   `GET /cases/{case_id}` 응답의 `snapshot.id`를 사용한다.
+## 분석 요청과 주간 리포트
 
-2. **AI 요약 생성 (body 없이 호출 → Bedrock 호출)**
+- [스냅샷 분석](routers/snapshots.py) · `POST /snapshots/{snapshot_id}/ai-summary`를 본문 없이 호출하면 스냅샷을 근거로 [Bedrock Claude](bedrock_ai.py)에 분석을 요청합니다. 요약·근거·점검 항목·권고 사항을 저장합니다.
+- [운영 현황](routers/summary.py) · 전체 및 계층별 상태를 조회하고 요약을 요청할 수 있습니다.
+- [주간 집계](routers/reports.py) · `GET /reports/weekly`는 기본 7일의 이벤트를 집계합니다. `POST /reports/weekly/ai`는 집계와 검색 결과를 바탕으로 하이라이트와 요약을 요청합니다.
 
-   ```bash
-   curl -X POST "http://localhost:8000/snapshots/{snapshot_id}/ai-summary" \
-     -H "Content-Type: application/json"
-   ```
+### RAG가 관여하는 지점
 
-   성공 시 `ai_summary_id`, `summary`, `evidence`, `checks`, `advice`가 JSON으로 반환된다.
+```mermaid
+flowchart TD
+    S["저장된 장애 요약"] -->|선택 기능| E["Titan 문서 임베딩"]
+    E --> V["PostgreSQL · pgvector"]
+    W["주간 집계"] --> Q["Titan 질의 임베딩"]
+    Q -->|코사인 거리 검색| V
+    V -->|최대 3건| R["주간 분석 프롬프트"]
+    W --> R
+    R --> B["Bedrock Claude"]
+```
 
-3. **케이스 상세에서 요약 확인**
-   ```bash
-   curl "http://localhost:8000/cases/{case_id}"
-   ```
-   응답의 `ai_summary`에 위에서 생성한 요약이 포함되어 있으면 정상 동작이다.
+[임베딩 함수](bedrock_embed.py)는 1,024차원 벡터만 허용합니다. [저장과 검색 SQL](services.py#L613-L671)은 `<=>` 거리 오름차순으로 정렬합니다. [주간 분석](routers/reports.py#L97-L146)은 검색에 실패하면 유사 사례 없이 계속합니다. 따라서 리포트가 생성돼도 검색이 성공했다는 뜻은 아닙니다. 실제 벡터 저장·검색 성공률과 분석 품질은 미검증입니다.
 
-**필수 환경 변수:** `.env`에 `BEDROCK_MODEL_ID`(필수), `AWS_REGION`(선택, 기본 `ap-northeast-2`) 설정.  
-로컬은 `aws configure`로 자격증명이 설정되어 있어야 한다.
+## 로컬 확인
 
----
+[Dockerfile](Dockerfile)은 Python 3.13을 사용합니다. 이 폴더에서 가상환경을 활성화하고 실행할 수 있는 명령입니다.
 
-## 수집기(Collector) 로컬 터널 + 수집 동작 확인
+```bash
+pip install -r requirements.txt
+python -m uvicorn main:app
+```
 
-Prometheus/Loki/Tempo가 원격에 있을 때 로컬에서 터널로 접속해 snapshot에 실제 데이터를 채우는 절차.
+[환경 설정](config.py)은 로컬 `.env`를 읽습니다. 인증 정보는 커밋하지 않습니다.
 
-1. **로컬 터널 (ssh -L)**  
-   예: Prom 19090, Loki 13100, Tempo 13200으로 포워딩.
+- **DB** · `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASSWORD`. PostgreSQL의 `aiops` 스키마와 테이블을 따로 준비해야 합니다. 전체 초기화 SQL은 포함하지 않습니다.
+- **수집** · `PROM_URL`, `LOKI_URL`, `TEMPO_URL`, 필요 시 `LOKI_TENANT_ID`와 `APP_LAYER_NAMESPACE`를 지정합니다.
+- **분석** · `AWS_REGION`, `BEDROCK_MODEL_ID`와 모델 호출 권한이 필요합니다. 실제 호출은 비용이 발생할 수 있습니다.
+- **검색** · `ENABLE_RAG_EMBEDDING`은 요약 임베딩 저장을 제어하며 로컬 기본값은 꺼짐입니다. `EMBED_MODEL_ID`의 로컬 기본값은 Titan v1이고 [EKS 설정](../../homeplate-obs-eks-portfolio-staging/kustomize/base/apps/aiops/02-aiops-backend-config.yaml)은 v2입니다. 모델 출력·DB 열의 차원과 pgvector 설치를 확인해야 합니다.
 
-   ```bash
-   ssh -L 19090:prom-host:9090 -L 13100:loki-host:3100 -L 13200:tempo-host:3200 user@jump-host
-   ```
+## Validation
 
-2. **환경 변수 (.env)**
+Python 3.12 격리 환경에서 의존성 설치와 컴파일 후 FastAPI TestClient로 `/health`, `/metrics`, `/openapi.json`의 HTTP 200을 확인했습니다. 이 결과로 DB 연결이나 외부 연동 상태를 판단할 수는 없습니다.
 
-   ```env
-   PROM_URL=http://localhost:19090
-   LOKI_URL=http://localhost:13100
-   TEMPO_URL=http://localhost:13200
-   ```
+3월 16일 기록에서 발화 알림 라벨을 발췌해 공통 라벨을 비우고 DB를 모의 처리했습니다. 아래 입력 조합은 사후 테스트용입니다.
 
-   터널 포트와 위 포트가 일치하도록 설정.
+| 입력 | 처리 | 제외 |
+| --- | ---: | ---: |
+| ArgoCDAppDegraded와 RedisLowHitRatio | 1 | 1 |
+| 발화 알림 4건 | 2 | 2 |
 
-3. **수집 동작 확인 (웹훅 → snapshot ok)**
-   - 백엔드 실행: `uvicorn main:app --host 0.0.0.0 --port 8000`
-   - 웹훅으로 케이스 생성(같은 case_key면 기존 case 갱신). 2분 이내 동일 case에 대한 중복 snapshot은 생성되지 않음.
-
-   ```bash
-   curl -X POST "http://localhost:8000/webhook/alertmanager" \
-     -H "Content-Type: application/json" \
-     -d '{"status":"firing","alerts":[{"status":"firing","labels":{"alertname":"Test","namespace":"hp-core","service":"hp-backend-core","severity":"warning","cluster":"local","env":"dev"},"annotations":{"summary":"테스트"}}]}'
-   ```
-
-   - 해당 case의 상세에서 snapshot 확인: `GET /cases/{case_id}`  
-     응답의 `snapshot`에 `prom_status`/`loki_status`/`tempo_status` 및 `prom`/`loki`/`tempo`(또는 empty)가 채워져 있으면 수집 정상.
-   - **Refresh** 시에는 2분 체크 없이 항상 새 snapshot 생성 후 collector 실행.
-
----
-
-## Layer (0단계) 마이그레이션 및 검증
-
-1. **DB 마이그레이션**
-
-   ```bash
-   psql -U <user> -d <dbname> -f db/002_add_layer.sql
-   ```
-
-   `aiops.cases`에 `layer` 컬럼과 `idx_cases_layer_status_last_seen` 인덱스가 추가된다.
-
-2. **labels.layer 포함 웹훅 → DB 저장**
-
-   ```bash
-   curl -X POST "http://localhost:8000/webhook/alertmanager" \
-     -H "Content-Type: application/json" \
-     -d '{"status":"firing","alerts":[{"status":"firing","labels":{"alertname":"Test","namespace":"hp-core","service":"hp-backend-core","layer":"ux","severity":"warning","cluster":"local","env":"dev"}}]}'
-   ```
-
-   이후 `GET /cases` 또는 해당 case 상세에서 `layer: "ux"` 확인.
-
-3. **labels.layer 없이 alertname으로 layer 판정**
-
-   ```bash
-   curl -X POST "http://localhost:8000/webhook/alertmanager" \
-     -H "Content-Type: application/json" \
-     -d '{"status":"firing","alerts":[{"status":"firing","labels":{"alertname":"BackendDown","namespace":"hp-core","service":"hp-backend-core","severity":"warning","cluster":"local","env":"dev"}}]}'
-   ```
-
-   `alertname`이 "Backend"로 시작하므로 `layer: "application"` 저장됨.
-
-4. **layer 필터**
-   ```bash
-   curl "http://localhost:8000/cases?layer=ux"
-   ```
-   `layer=ux`인 케이스만 반환되는지 확인.
+DB 대역이 최근 스냅샷이 있다고 응답해 새 수집은 없었습니다. 정상 건은 이벤트 저장 함수 호출까지 확인했습니다. [라우터의 HTTP 400 변환](routers/webhook.py#L23-L31)은 남아 있습니다. 당시 요청 단위, 실제 HTTP 복구, DB 커밋과 최종 패치 단독 작성자는 확인되지 않았습니다.
